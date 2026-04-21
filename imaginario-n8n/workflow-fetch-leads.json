@@ -1,0 +1,233 @@
+{
+  "name": "Imaginario — Fetch Leads Pipeline",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "fetch-leads",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "a1b2c3d4-0001-0001-0001-000000000001",
+      "name": "Webhook — Fetch Leads Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1.1,
+      "position": [180, 300],
+      "webhookId": "imaginario-fetch-leads-v1"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ─── Validate & extract trigger payload ───────────────────────────\n// The backend may pass optional filters: since, label, maxResults\nconst body = $input.first().json.body || {};\n\nconst config = {\n  since: body.since || null,         // e.g. '2024-01-15T00:00:00Z'\n  label: body.label || 'INBOX',       // Gmail label to scan\n  maxResults: body.maxResults || 50,  // max emails to fetch\n  source: body.source || 'gmail',\n};\n\nconsole.log('[Imaginario] Fetch Leads triggered', config);\n\nreturn [{ json: config }];"
+      },
+      "id": "a1b2c3d4-0002-0002-0002-000000000002",
+      "name": "Prepare Gmail Query",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 300]
+    },
+    {
+      "parameters": {
+        "operation": "getAll",
+        "filters": {
+          "q": "=is:unread in:inbox newer_than:1d",
+          "labelIds": ["INBOX"]
+        },
+        "returnAll": false,
+        "limit": "={{ $json.maxResults }}",
+        "options": {
+          "format": "full"
+        }
+      },
+      "id": "a1b2c3d4-0003-0003-0003-000000000003",
+      "name": "Gmail — Read Emails",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [660, 300],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "REPLACE_WITH_GMAIL_CREDENTIAL_ID",
+          "name": "Gmail OAuth2 — Imaginario"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// ─── Extract & normalize lead data from Gmail messages ───────────\n// Each Gmail message has: id, threadId, snippet, payload (headers + parts)\n\nconst items = $input.all();\nconst leads = [];\nconst seen = new Set(); // dedupe by sender email\n\nfor (const item of items) {\n  try {\n    const msg = item.json;\n    const headers = msg.payload?.headers || [];\n\n    // Extract headers\n    const getHeader = (name) => \n      headers.find(h => h.name.toLowerCase() === name.toLowerCase())?.value || '';\n\n    const fromRaw   = getHeader('From');   // e.g. \"John Doe <john@acme.com>\"\n    const subject   = getHeader('Subject');\n    const dateStr   = getHeader('Date');\n\n    // Parse email and name from From field\n    const emailMatch = fromRaw.match(/<([^>]+)>/);\n    const email = emailMatch ? emailMatch[1].toLowerCase() : fromRaw.toLowerCase().trim();\n    const name  = fromRaw.replace(/<[^>]+>/, '').replace(/\"/g, '').trim() || null;\n\n    // Skip invalid, already seen, or internal emails\n    if (!email || !email.includes('@')) continue;\n    if (seen.has(email)) continue;\n    // CONFIGURE: add your domain(s) to skip internal senders\n    if (email.endsWith('@imaginario.ai')) continue;\n    seen.add(email);\n\n    // Extract body text (prefer plain text part)\n    let body = msg.snippet || '';\n    const parts = msg.payload?.parts || [];\n    for (const part of parts) {\n      if (part.mimeType === 'text/plain' && part.body?.data) {\n        const decoded = Buffer.from(part.body.data, 'base64').toString('utf-8');\n        body = decoded.substring(0, 1000); // cap at 1000 chars\n        break;\n      }\n    }\n\n    // Build normalized lead object\n    leads.push({\n      name: name || null,\n      email,\n      message: body.trim() || null,\n      source: 'gmail',\n      tags: ['gmail', 'auto-import'],\n      externalId: msg.id || null,\n      // Pass subject as additional context\n      _meta: { subject, date: dateStr, threadId: msg.threadId },\n    });\n\n  } catch (err) {\n    console.error('[Imaginario] Failed to parse email:', err.message);\n    // Continue — don't let one bad email kill the batch\n  }\n}\n\nconsole.log(`[Imaginario] Normalized ${leads.length} leads from ${items.length} emails`);\n\nif (leads.length === 0) {\n  // Return an empty signal so downstream handles gracefully\n  return [{ json: { leads: [], count: 0, skipped: items.length } }];\n}\n\nreturn [{ json: { leads, count: leads.length, raw: items.length } }];"
+      },
+      "id": "a1b2c3d4-0004-0004-0004-000000000004",
+      "name": "Normalize Lead Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "check-leads-exist",
+              "leftValue": "={{ $json.count }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a1b2c3d4-0005-0005-0005-000000000005",
+      "name": "Any Leads Found?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1140, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.BACKEND_URL }}/api/leads/bulk",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-N8N-Secret",
+              "value": "={{ $env.N8N_BACKEND_SECRET }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": []
+        },
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ leads: $json.leads }) }}",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "neverError": false
+            }
+          }
+        }
+      },
+      "id": "a1b2c3d4-0006-0006-0006-000000000006",
+      "name": "POST /api/leads/bulk",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1380, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build success response\nconst result = $input.first().json;\nreturn [{\n  json: {\n    success: true,\n    message: 'Leads imported successfully',\n    summary: result,\n    timestamp: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "a1b2c3d4-0007-0007-0007-000000000007",
+      "name": "Build Success Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1620, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// No leads found — return graceful empty response\nreturn [{\n  json: {\n    success: true,\n    message: 'No new leads found in Gmail',\n    summary: { created: 0, skipped: 0 },\n    timestamp: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "a1b2c3d4-0008-0008-0008-000000000008",
+      "name": "No Leads — Return Empty",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1380, 420]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "a1b2c3d4-0009-0009-0009-000000000009",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1860, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ─── Global Error Handler ────────────────────────────────────────\nconst error = $input.first();\nconsole.error('[Imaginario] Fetch Leads pipeline error:', JSON.stringify(error.json));\n\nreturn [{\n  json: {\n    success: false,\n    error: 'Pipeline failed — check n8n logs',\n    details: error.json?.message || 'Unknown error',\n    timestamp: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "a1b2c3d4-0010-0010-0010-000000000010",
+      "name": "Error Handler",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 540],
+      "onError": "continueErrorOutput"
+    }
+  ],
+  "connections": {
+    "Webhook — Fetch Leads Trigger": {
+      "main": [
+        [{ "node": "Prepare Gmail Query", "type": "main", "index": 0 }]
+      ]
+    },
+    "Prepare Gmail Query": {
+      "main": [
+        [{ "node": "Gmail — Read Emails", "type": "main", "index": 0 }]
+      ]
+    },
+    "Gmail — Read Emails": {
+      "main": [
+        [{ "node": "Normalize Lead Data", "type": "main", "index": 0 }]
+      ]
+    },
+    "Normalize Lead Data": {
+      "main": [
+        [{ "node": "Any Leads Found?", "type": "main", "index": 0 }]
+      ]
+    },
+    "Any Leads Found?": {
+      "main": [
+        [{ "node": "POST /api/leads/bulk", "type": "main", "index": 0 }],
+        [{ "node": "No Leads — Return Empty", "type": "main", "index": 0 }]
+      ]
+    },
+    "POST /api/leads/bulk": {
+      "main": [
+        [{ "node": "Build Success Response", "type": "main", "index": 0 }]
+      ]
+    },
+    "Build Success Response": {
+      "main": [
+        [{ "node": "Respond to Webhook", "type": "main", "index": 0 }]
+      ]
+    },
+    "No Leads — Return Empty": {
+      "main": [
+        [{ "node": "Respond to Webhook", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "imaginario-error-handler"
+  },
+  "staticData": null,
+  "tags": ["imaginario", "leads", "gmail", "production"],
+  "meta": {
+    "description": "Fetches unread Gmail emails, normalizes lead data, and bulk-imports to Imaginario backend. Triggered by backend webhook.",
+    "version": "1.0.0"
+  },
+  "id": "imaginario-fetch-leads-v1"
+}
