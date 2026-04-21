@@ -1,0 +1,286 @@
+{
+  "name": "Imaginario — Contact Selected Leads Pipeline",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "contact-leads",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "b1c2d3e4-0001-0001-0001-100000000001",
+      "name": "Webhook — Contact Leads Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1.1,
+      "position": [180, 300],
+      "webhookId": "imaginario-contact-leads-v1"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ─── Validate incoming payload from backend ───────────────────────\n// Expected: { leads: [{name, email, message, company, analysis}] }\n\nconst body = $input.first().json.body || {};\nconst leads = body.leads || [];\n\nif (!Array.isArray(leads) || leads.length === 0) {\n  throw new Error('Invalid payload: leads must be a non-empty array');\n}\n\nif (leads.length > 50) {\n  throw new Error('Batch too large: max 50 leads per contact run');\n}\n\n// Validate each lead has at minimum an email\nconst valid = leads.filter(l => l.email && l.email.includes('@'));\nconst invalid = leads.length - valid.length;\n\nconsole.log(`[Imaginario] Contact pipeline — ${valid.length} valid, ${invalid} skipped`);\n\n// Flatten into individual items for SplitInBatches\nreturn valid.map(lead => ({\n  json: {\n    ...lead,\n    _pipelineId: body.pipelineId || `pipe_${Date.now()}`,\n    _startedAt: new Date().toISOString(),\n  }\n}));"
+      },
+      "id": "b1c2d3e4-0002-0002-0002-100000000002",
+      "name": "Validate & Flatten Leads",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 300]
+    },
+    {
+      "parameters": {
+        "batchSize": 1,
+        "options": {
+          "reset": false
+        }
+      },
+      "id": "b1c2d3e4-0003-0003-0003-100000000003",
+      "name": "SplitInBatches — One Lead At a Time",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [660, 300]
+    },
+    {
+      "parameters": {
+        "resource": "chat",
+        "operation": "complete",
+        "modelId": {
+          "__rl": true,
+          "value": "gpt-4o",
+          "mode": "list",
+          "cachedResultName": "gpt-4o"
+        },
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "You are Alex, the AI sales agent for Imaginario — a creative AI marketing platform that helps businesses craft authentic, high-impact marketing through intelligent automation. Imaginario's voice is bold, human, and results-driven — never robotic, never generic.\n\nYour task is to write a cold outreach email to a potential lead. The email must:\n- Feel like it was written by a real human, not a bot\n- Be maximum 150 words in the body\n- Open with something specific to their context (company, message, or domain)\n- Include ONE clear, low-pressure call-to-action\n- NEVER use: \"I hope this finds you well\", \"synergy\", \"leverage\", \"game-changer\", \"revolutionary\"\n- Match tone to their context: use formal for enterprise, casual for startups/freelancers\n- Sign off as: Alex from Imaginario\n\nSubject line rules:\n- Under 8 words, no ALL CAPS, no emojis, creates genuine curiosity\n\nReturn ONLY valid JSON. No markdown. No explanation. No code blocks.\n\nJSON structure:\n{\n  \"subject\": \"<subject line>\",\n  \"body\": \"<full email body, use \\\\n for line breaks>\",\n  \"tone\": \"formal|casual|persuasive\",\n  \"wordCount\": <integer>\n}"
+            },
+            {
+              "role": "user",
+              "content": "=Write a personalized outreach email for this lead:\n\nName: {{ $json.name || 'not provided' }}\nEmail: {{ $json.email }}\nCompany: {{ $json.company || 'not provided' }}\nEmail Domain: {{ $json.email.split('@')[1] }}\nLead Score: {{ $json.analysis?.score ?? 'unknown' }}\nClassification: {{ $json.analysis?.classification ?? 'unknown' }}\nLead Intent: {{ $json.analysis?.intent ?? 'unknown' }}\nSuggested Tone: {{ $json.analysis?.tone ?? 'casual' }}\nSuggested Approach: {{ ($json.analysis?.approach ?? 'soft_intro').replace('_', ' ') }}\nTags: {{ ($json.tags ?? []).join(', ') || 'none' }}\n\nTheir initial message (if any):\n\"{{ $json.message || $json.initialMessage || 'No message — this is cold outreach' }}\"\n\n{{ $json.message || $json.initialMessage ? 'IMPORTANT: They sent us a message. Reference and respond to it directly.' : '' }}\n{{ $json.company ? 'IMPORTANT: Reference their company naturally in the email.' : '' }}"
+            }
+          ]
+        },
+        "options": {
+          "temperature": 0.7,
+          "maxTokens": 600,
+          "responseFormat": "json_object"
+        }
+      },
+      "id": "b1c2d3e4-0004-0004-0004-100000000004",
+      "name": "OpenAI — Generate Personalized Email",
+      "type": "n8n-nodes-base.openAi",
+      "typeVersion": 1.6,
+      "position": [900, 300],
+      "credentials": {
+        "openAiApi": {
+          "id": "REPLACE_WITH_OPENAI_CREDENTIAL_ID",
+          "name": "OpenAI API — Imaginario"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// ─── Parse OpenAI response + merge with lead data ─────────────────\nconst openaiResponse = $input.first().json;\nconst leadData = $('SplitInBatches — One Lead At a Time').first().json;\n\nlet email;\ntry {\n  // OpenAI json_object mode returns content as a string\n  const content = openaiResponse.message?.content || openaiResponse.choices?.[0]?.message?.content || '{}';\n  email = typeof content === 'string' ? JSON.parse(content) : content;\n} catch (err) {\n  throw new Error(`Failed to parse OpenAI response: ${err.message}`);\n}\n\nif (!email.subject || !email.body) {\n  throw new Error('OpenAI returned incomplete email — missing subject or body');\n}\n\nconsole.log(`[Imaginario] Email generated for ${leadData.email}: \"${email.subject}\"`);\n\n// Compose final send payload\nreturn [{\n  json: {\n    // Lead context\n    leadEmail: leadData.email,\n    leadName: leadData.name || null,\n    leadCompany: leadData.company || null,\n    pipelineId: leadData._pipelineId,\n\n    // Generated email\n    subject: email.subject,\n    body: email.body,\n    tone: email.tone || 'casual',\n    wordCount: email.wordCount || 0,\n\n    // AI metadata\n    aiModel: 'gpt-4o',\n    generatedAt: new Date().toISOString(),\n\n    // Tokens used (for billing tracking)\n    tokensUsed: openaiResponse.usage?.total_tokens || 0,\n  }\n}];"
+      },
+      "id": "b1c2d3e4-0005-0005-0005-100000000005",
+      "name": "Parse & Merge Email Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 300]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $json.leadEmail }}",
+        "subject": "={{ $json.subject }}",
+        "emailType": "text",
+        "message": "={{ $json.body }}",
+        "options": {
+          "fromName": "Alex from Imaginario",
+          "replyTo": "REPLACE_WITH_YOUR_REPLY_TO_EMAIL"
+        }
+      },
+      "id": "b1c2d3e4-0006-0006-0006-100000000006",
+      "name": "Gmail — Send Email",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [1380, 300],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "REPLACE_WITH_GMAIL_CREDENTIAL_ID",
+          "name": "Gmail OAuth2 — Imaginario"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.BACKEND_URL }}/api/leads/update-status",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-N8N-Secret",
+              "value": "={{ $env.N8N_BACKEND_SECRET }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"email\": \"{{ $json.leadEmail }}\",\n  \"status\": \"contacted\",\n  \"response\": {{ JSON.stringify($json.body) }},\n  \"metadata\": {\n    \"subject\": {{ JSON.stringify($json.subject) }},\n    \"aiModel\": \"{{ $json.aiModel }}\",\n    \"tokensUsed\": {{ $json.tokensUsed }},\n    \"tone\": \"{{ $json.tone }}\",\n    \"wordCount\": {{ $json.wordCount }},\n    \"pipelineId\": \"{{ $json.pipelineId }}\",\n    \"sentAt\": \"{{ $json.generatedAt }}\"\n  }\n}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "b1c2d3e4-0007-0007-0007-100000000007",
+      "name": "POST /api/leads/update-status",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1620, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ─── Log success for this individual lead ─────────────────────────\nconst result = $input.first().json;\nconsole.log(`[Imaginario] ✓ Lead contacted & status updated: ${result.lead?.email || 'unknown'}`);\nreturn [{ json: { success: true, ...result } }];"
+      },
+      "id": "b1c2d3e4-0008-0008-0008-100000000008",
+      "name": "Log Lead Success",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1860, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ─── Collect all per-lead results and build final response ────────\n// This node runs after ALL items in SplitInBatches complete\nconst items = $input.all();\n\nconst succeeded = items.filter(i => i.json.success).length;\nconst failed = items.filter(i => !i.json.success).length;\n\nreturn [{\n  json: {\n    success: true,\n    message: `Contact pipeline complete: ${succeeded} emailed, ${failed} failed`,\n    summary: { total: items.length, succeeded, failed },\n    timestamp: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "b1c2d3e4-0009-0009-0009-100000000009",
+      "name": "Aggregate Results",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2100, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "b1c2d3e4-0010-0010-0010-100000000010",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2340, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ─── Per-lead error handler ────────────────────────────────────────\n// Catches email send or status update failures for individual leads\nconst error = $input.first();\nconst leadCtx = $('Parse & Merge Email Data').first()?.json || {};\n\nconsole.error(`[Imaginario] Lead pipeline error for ${leadCtx.leadEmail}:`, JSON.stringify(error.json));\n\n// Try to still update backend with error status\nreturn [{\n  json: {\n    success: false,\n    leadEmail: leadCtx.leadEmail || 'unknown',\n    error: error.json?.message || 'Unknown error in contact pipeline',\n    timestamp: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "b1c2d3e4-0011-0011-0011-100000000011",
+      "name": "Per-Lead Error Handler",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1620, 500]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.BACKEND_URL }}/api/leads/update-status",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-N8N-Secret",
+              "value": "={{ $env.N8N_BACKEND_SECRET }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"email\": \"{{ $json.leadEmail }}\",\n  \"status\": \"error\",\n  \"response\": null,\n  \"metadata\": {\n    \"error\": {{ JSON.stringify($json.error) }},\n    \"failedAt\": \"{{ $json.timestamp }}\"\n  }\n}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "b1c2d3e4-0012-0012-0012-100000000012",
+      "name": "Report Error to Backend",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1860, 500]
+    }
+  ],
+  "connections": {
+    "Webhook — Contact Leads Trigger": {
+      "main": [
+        [{ "node": "Validate & Flatten Leads", "type": "main", "index": 0 }]
+      ]
+    },
+    "Validate & Flatten Leads": {
+      "main": [
+        [{ "node": "SplitInBatches — One Lead At a Time", "type": "main", "index": 0 }]
+      ]
+    },
+    "SplitInBatches — One Lead At a Time": {
+      "main": [
+        [{ "node": "OpenAI — Generate Personalized Email", "type": "main", "index": 0 }],
+        [{ "node": "Aggregate Results", "type": "main", "index": 0 }]
+      ]
+    },
+    "OpenAI — Generate Personalized Email": {
+      "main": [
+        [{ "node": "Parse & Merge Email Data", "type": "main", "index": 0 }]
+      ]
+    },
+    "Parse & Merge Email Data": {
+      "main": [
+        [{ "node": "Gmail — Send Email", "type": "main", "index": 0 }]
+      ]
+    },
+    "Gmail — Send Email": {
+      "main": [
+        [{ "node": "POST /api/leads/update-status", "type": "main", "index": 0 }]
+      ]
+    },
+    "POST /api/leads/update-status": {
+      "main": [
+        [{ "node": "Log Lead Success", "type": "main", "index": 0 }]
+      ]
+    },
+    "Log Lead Success": {
+      "main": [
+        [{ "node": "SplitInBatches — One Lead At a Time", "type": "main", "index": 0 }]
+      ]
+    },
+    "Aggregate Results": {
+      "main": [
+        [{ "node": "Respond to Webhook", "type": "main", "index": 0 }]
+      ]
+    },
+    "Per-Lead Error Handler": {
+      "main": [
+        [{ "node": "Report Error to Backend", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "imaginario-error-handler"
+  },
+  "staticData": null,
+  "tags": ["imaginario", "outreach", "openai", "gmail", "production"],
+  "meta": {
+    "description": "Receives selected leads from CRM, generates personalized outreach emails via GPT-4o, sends via Gmail, and logs status back to backend. Processes one lead at a time to avoid rate limits.",
+    "version": "1.0.0"
+  },
+  "id": "imaginario-contact-leads-v1"
+}
